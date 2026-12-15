@@ -11,6 +11,19 @@ const { assign, freeze } = Object;
 
 const onSend = makeMessageBreakpointTester('ENDO_SEND_BREAKPOINTS');
 
+// P1: recognize an alleged promise (promise step) by the registered
+// pass-style key only, as an own data property. No pass-style import.
+const PASS_STYLE = Symbol.for('passStyle');
+const isAllegedPromise = v => {
+  if (Object(v) !== v) {
+    return false;
+  }
+  const desc = Reflect.getOwnPropertyDescriptor(v, PASS_STYLE);
+  return !!desc && 'value' in desc && desc.value === 'promise';
+};
+const isThenable = v =>
+  Object(v) === v && !isAllegedPromise(v) && typeof v.then === 'function';
+
 /** @type {ProxyHandler<any>} */
 const baseFreezableProxyHandler = {
   set(_target, _prop, _value) {
@@ -262,9 +275,36 @@ const makeE = HandledPromise => {
          * @readonly
          */
         when: (x, onfulfilled, onrejected) =>
-          HandledPromise.resolve(x).then(
-            ...trackTurns([onfulfilled, onrejected]),
-          ),
+          // P1: follow `HandledPromise.when` until a value that is neither a
+          // thenable nor an alleged promise appears. An alleged promise that
+          // resolves to itself (no handler, or a handler without `when`)
+          // rejects, as does any longer cycle.
+          new HandledPromise((resolve, reject) => {
+            const seen = new WeakSet();
+            const follow = v => {
+              if (isAllegedPromise(v)) {
+                if (seen.has(v)) {
+                  reject(
+                    makeError(
+                      X`alleged promise ${q(v)} resolved to itself (no handler 'when' hook)`,
+                      TypeError,
+                    ),
+                  );
+                  return;
+                }
+                seen.add(v);
+              }
+              HandledPromise.when(
+                v,
+                w =>
+                  isAllegedPromise(w) || isThenable(w)
+                    ? follow(w)
+                    : resolve(w),
+                reject,
+              ).catch(reject);
+            };
+            follow(x);
+          }).then(...trackTurns([onfulfilled, onrejected])),
       },
     ),
   );

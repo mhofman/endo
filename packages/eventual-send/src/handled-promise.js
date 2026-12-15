@@ -64,6 +64,16 @@ export const makeHandledPromise = () => {
   const promiseToPresence = new WeakMap();
   const forwardedPromiseToPromise = new WeakMap(); // forwarding, union-find-ish
 
+  // P1 (liveslots v2): handler domains. A handler joins at most one domain,
+  // once. A result promise of an operation on a target whose handler is in a
+  // domain joins that domain at creation, forever. Nothing maps an object to
+  // its domain outside this closure: the only question a holder of a domain
+  // can ask is `domain.has(x)`.
+  /** @type {WeakMap<object, object>} */
+  const handlerToDomain = new WeakMap();
+  /** @type {WeakMap<object, object>} */
+  const memberToDomain = new WeakMap();
+
   /**
    * You can imagine a forest of trees in which the roots of each tree is an
    * unresolved HandledPromise or a non-Promise, and each node's parent is the
@@ -159,6 +169,12 @@ export const makeHandledPromise = () => {
     if (typeof hfn === 'function') {
       const result = apply(hfn, handler, [o, ...opArgs, returnedP]);
       return makeResult(result);
+    }
+
+    if (actualOp === 'when') {
+      // P1: a handler without a `when` hook: the reaction gets the value.
+      // eslint-disable-next-line no-use-before-define
+      return localWhen(o, ...opArgs);
     }
 
     if (actualOp === 'applyMethod') {
@@ -305,9 +321,17 @@ export const makeHandledPromise = () => {
         // Sanity checks.
         validateHandler(presenceHandler);
 
-        const { proxy: proxyOpts } = options;
+        const { proxy: proxyOpts, step: stepOpts } = options;
         let presence;
-        if (proxyOpts) {
+        if (stepOpts) {
+          const { toStringTag } = stepOpts;
+          presence = freeze({
+            [Symbol.for('passStyle')]: 'promise',
+            ...(toStringTag === undefined
+              ? {}
+              : { [Symbol.toStringTag]: toStringTag }),
+          });
+        } else if (proxyOpts) {
           const {
             handler: proxyHandler,
             // The proxy target can be frozen but should not be hardened
@@ -432,6 +456,64 @@ export const makeHandledPromise = () => {
       args = [...args];
       handle(target, 'applyMethodSendOnly', [prop, args]).catch(() => {});
     },
+    /**
+     * P1: `HandledPromise.when(value, onFulfilled, onRejected)`.
+     * In a later turn, once `value` designates a target, call the `when`
+     * hook of that target's handler (presence/step handler, or the pending
+     * handler of a still-pending handled promise if that handler has a
+     * `when` hook). With no handler, or a handler without `when`, the
+     * reactions get the value itself (one hop through native promises).
+     * Returns a native promise for the result of the hook or reaction.
+     *
+     * @param {any} value
+     * @param {(value: any) => any} [onFulfilled]
+     * @param {(reason: any) => any} [onRejected]
+     */
+    when(value, onFulfilled, onRejected) {
+      return handle(value, 'when', [onFulfilled, onRejected]);
+    },
+    /**
+     * P1: make a handler domain. Only its holder can add handlers to it and
+     * ask whether a promise or handled target belongs to it.
+     */
+    makeDomain() {
+      const domain = freeze({
+        /** @param {object} handler */
+        addHandler(handler) {
+          Object(handler) === handler || Fail`handler must be an object`;
+          !handlerToDomain.has(handler) ||
+            Fail`handler already belongs to a domain`;
+          handlerToDomain.set(handler, domain);
+        },
+        /** @param {any} x */
+        has(x) {
+          if (Object(x) !== x) {
+            return false;
+          }
+          // eslint-disable-next-line no-use-before-define
+          return domainOfTarget(x) === domain;
+        },
+      });
+      return domain;
+    },
+    /**
+     * P1: mint a promise step: a frozen record whose only own keys are the
+     * registered `Symbol.for('passStyle')` (value 'promise') and optionally
+     * `Symbol.toStringTag`. To HandledPromise it is a presence: a
+     * non-thenable target with a handler. HandledPromise does not import
+     * pass-style; it only writes the registered symbol.
+     *
+     * @param {Handler<any>} handler
+     * @param {string} [toStringTag]
+     */
+    makeStep(handler, toStringTag = undefined) {
+      let step;
+      // eslint-disable-next-line no-new
+      new HandledPromise((_res, _rej, resolveWithPresence) => {
+        step = resolveWithPresence(handler, { step: { toStringTag } });
+      });
+      return step;
+    },
     resolve(value) {
       // Resolving a Presence returns the pre-registered handled promise.
       let resolvedPromise = presenceToPromise.get(/** @type {any} */ (value));
@@ -484,6 +566,47 @@ export const makeHandledPromise = () => {
     ),
     applyMethod: makeForwarder('applyMethod', localApplyMethod),
     applyMethodSendOnly: makeForwarder('applyMethodSendOnly', localApplyMethod),
+    // eslint-disable-next-line no-use-before-define
+    when: makeForwarder('when', (o, ...args) => localWhen(o, ...args)),
+  };
+
+  /**
+   * P1: the reaction gets the value itself.
+   *
+   * @param {any} o
+   * @param {(v: any) => any} [onFulfilled]
+   * @param {(r: any) => any} [_onRejected]
+   */
+  const localWhen = (o, onFulfilled, _onRejected) =>
+    typeof onFulfilled === 'function' ? onFulfilled(o) : o;
+
+  /**
+   * P1: synchronously find the domain of a target, running no user code:
+   * only WeakMap lookups along the forwarding chain. Internal only.
+   *
+   * @param {any} target
+   * @returns {object | undefined}
+   */
+  const domainOfTarget = target => {
+    let p = target;
+    for (;;) {
+      const memberDomain = memberToDomain.get(p);
+      if (memberDomain) {
+        return memberDomain;
+      }
+      const handler =
+        promiseToPendingHandler.get(p) ||
+        presenceToHandler.get(p) ||
+        presenceToHandler.get(promiseToPresence.get(p));
+      const domain = handler && handlerToDomain.get(handler);
+      if (domain) {
+        return domain;
+      }
+      if (!forwardedPromiseToPromise.has(p)) {
+        return undefined;
+      }
+      p = forwardedPromiseToPromise.get(p);
+    }
   };
 
   handle = (...handleArgs) => {
@@ -491,6 +614,8 @@ export const makeHandledPromise = () => {
     harden(handleArgs);
     const [_p, operation, opArgs, ...dispatchArgs] = handleArgs;
     let [p] = handleArgs;
+    // P1: decide domain membership of returnedP now, before any turn passes.
+    const targetDomain = Object(p) === p ? domainOfTarget(p) : undefined;
     const doDispatch = (handlerName, handler, o) =>
       dispatchToHandler(
         handlerName,
@@ -524,6 +649,16 @@ export const makeHandledPromise = () => {
         if (raceIsOver) {
           return;
         }
+        if (operation === 'when' && typeof opArgs[1] === 'function') {
+          // P1: a rejected target goes to the onRejected reaction.
+          raceIsOver = true;
+          try {
+            resolve(harden(opArgs[1](reason)));
+          } catch (e) {
+            reject(harden(e));
+          }
+          return;
+        }
         reject(harden(reason));
         raceIsOver = true;
       };
@@ -540,7 +675,14 @@ export const makeHandledPromise = () => {
         .then(() => {
           p = shorten(p);
           const pendingHandler = promiseToPendingHandler.get(p);
-          if (pendingHandler) {
+          if (
+            pendingHandler &&
+            operation === 'when' &&
+            typeof pendingHandler.when !== 'function'
+          ) {
+            // P1: a pending handler without a `when` hook cannot answer;
+            // wait for the other contestant (the target's settlement).
+          } else if (pendingHandler) {
             // resolve to the answer from the specific pending handler,
             win('pendingHandler', pendingHandler, p);
           } else if (!p || typeof p.then !== 'function') {
@@ -556,6 +698,10 @@ export const makeHandledPromise = () => {
         })
         .catch(lose);
     });
+    // P1: membership is recorded at creation and never changes.
+    if (targetDomain && !SEND_ONLY_RE.test(operation)) {
+      memberToDomain.set(returnedP, targetDomain);
+    }
 
     // We return a handled promise with the default pending handler.  This
     // prevents a race between the above Promise.resolves and pipelining.
