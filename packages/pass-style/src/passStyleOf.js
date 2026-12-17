@@ -22,6 +22,7 @@ import {
   isErrorLike,
 } from './error.js';
 import { RemotableHelper } from './remotable.js';
+import { PromiseHelper } from './promise.js';
 
 import { assertPassableSymbol } from './symbol.js';
 import { assertSafePromise } from './safe-promise.js';
@@ -49,6 +50,7 @@ const makeHelperTable = passStyleHelpers => {
     tagged: undefined,
     error: undefined,
     remotable: undefined,
+    promise: undefined,
   };
   for (const helper of passStyleHelpers) {
     const { styleName } = helper;
@@ -95,6 +97,7 @@ const assertValid = (helper, candidate, passStyleOfRecur) => {
 const makePassStyleOf = passStyleHelpers => {
   const HelperTable = makeHelperTable(passStyleHelpers);
   const remotableHelper = HelperTable.remotable;
+  const promiseHelper = HelperTable.promise;
 
   /**
    * Purely for performance. However it is mutable static state, and
@@ -171,13 +174,19 @@ const makePassStyleOf = passStyleHelpers => {
                 : X`Cannot pass non-frozen objects like ${inner}. Use harden()`,
             );
           }
+          // Read the tag first: a 'promise'-tagged value may be thenable, and
+          // `isPromise` would [[Get]] its `then` (and queue a call to it).
+          const passStyleTag = inner[PASS_STYLE];
+          if (passStyleTag === 'promise') {
+            assertValid(promiseHelper, inner, passStyleOfRecur);
+            return 'promise';
+          }
           if (isPromise(inner)) {
             assertSafePromise(inner);
             return 'promise';
           }
           typeof inner.then !== 'function' ||
             Fail`Cannot pass non-promise thenables`;
-          const passStyleTag = inner[PASS_STYLE];
           if (passStyleTag !== undefined) {
             assert.typeof(passStyleTag, 'string');
             const helper = HelperTable[passStyleTag];
@@ -198,6 +207,10 @@ const makePassStyleOf = passStyleHelpers => {
         case 'function': {
           isFrozen(inner) ||
             Fail`Cannot pass non-frozen objects like ${inner}. Use harden()`;
+          if (inner[PASS_STYLE] === 'promise') {
+            assertValid(promiseHelper, inner, passStyleOfRecur);
+            return 'promise';
+          }
           typeof inner.then !== 'function' ||
             Fail`Cannot pass non-promise thenables`;
           assertValid(remotableHelper, inner, passStyleOfRecur);
@@ -240,6 +253,7 @@ export const passStyleOf =
     TaggedHelper,
     ErrorHelper,
     RemotableHelper,
+    PromiseHelper,
   ]);
 
 export const assertPassable = val => {
